@@ -1,0 +1,11 @@
+<Mod
+	title="Direct Weapon Control"
+	description="Aim, shoot with your mouse cursor, and also reload while keeping your eye on the possible immediate threat. Inspired heavily by Triview Assault & QOL Tweaks. Requires dk2ml 2.0.2+."
+	image="mod_image.jpg"
+	author="Local"
+	tags="Gameplay,Utility"
+	changeNotes="1.0.0: Initial release - RMB aim + LMB tap/hold fire, Direct-Aim toggle keybind, DShK tilt-slider LMB+RMB firing, selectable aim modes (Cursor Free-Fire / Wait for Muzzle Alignment)."
+	languageMod=""
+	gameVersion="114"
+	version="1.0.0"
+/>

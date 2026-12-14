@@ -100,6 +100,8 @@ typedef void (*FnCmdQueueCrouch)(void* humanServer, bool crouch);
 typedef void (*FnDeleteActionWaypoint)(void* humanServer, void* actionWpServer);
 typedef void* (*FnTryFindQueuedCommand)(void* humanServer, int cmdType);
 typedef void* (*FnCreateQueueCommand)(void* humanServer, int cmdType, void* pCallback, void* pInterrupted);
+typedef void (*FnNetSendChatMessage)(void* gameClient, const char* msg);
+typedef bool (*FnCanLocalClientControl)(const void* humanClient);
 
 /* ImGui / ImDrawList function pointer types (verified from DoorKickers2.exe x64 ABI) */
 typedef bool (*FnImGuiBegin)(const char* name, bool* pOpen, int flags);
@@ -184,6 +186,10 @@ static void* g_fnSliderOnCursorDown = NULL;
 static void* g_fnSliderOnCursorUp = NULL;
 static void* g_fnHumanServerUpdate = NULL;
 static void* g_fnBrainPlayerThink = NULL;
+static void* g_fnNetProcessCommand = NULL;
+
+static FnNetSendChatMessage g_fnNetSendChatMessage = NULL;
+static FnCanLocalClientControl g_fnCanLocalClientControl = NULL;
 
 static FnIsAnyMenuOpened g_fnIsAnyMenuOpened = NULL;
 static FnIsPaused g_fnIsPaused = NULL;
@@ -227,6 +233,8 @@ static int32_t g_imguiDrawFlagsClosed = 1;
 
 /* Resolved type sizes */
 static uint32_t g_szFirearmShoot = 0;
+static uint32_t g_szChatMsg = 0;
+static uint32_t g_szServerClient = 0;
 
 /* Resolved field offsets */
 static int32_t g_offEntityPool = -1;
@@ -235,6 +243,14 @@ static int32_t g_offEntityOrigin = -1;
 static int32_t g_offEntityHealth = -1;
 
 static int32_t g_offGameClientState = -1;
+static int32_t g_offGameClientServer = -1;
+static int32_t g_offGameClientChatMsgs = -1;
+static int32_t g_offGameClientNumChatMsgs = -1;
+static int32_t g_offGcServerState = -1;
+static int32_t g_offGcServerClientIndex = -1;
+static int32_t g_offChatMsgTxt = -1;
+static int32_t g_offGameServerClients = -1;
+static int32_t g_offServerClientState = -1;
 static int32_t g_offGameServerFrameDT = -1;
 
 static int32_t g_offGameInputState = -1;
@@ -359,6 +375,11 @@ typedef struct DshkSuppressSlot {
     uint32_t lastEmptyClickTick;
     int32_t burstShotsFired;
     int32_t burstPauseRemainMs;
+    bool isRemote;
+    int32_t burstRounds;
+    int32_t burstPauseMs;
+    bool autoReload;
+    bool tacticalReload;
 } DshkSuppressSlot;
 
 static DshkSuppressSlot g_dshkSuppress[MAX_DSHK_SUPPRESS] = {0};
@@ -380,6 +401,51 @@ typedef struct DirectFireRequest {
 } DirectFireRequest;
 
 static DirectFireRequest g_req = {0};
+
+/* --- Two-Way Co-op Sync State (Silent "\x01D" prefix over DK2 reliable chat channel) --- */
+#define MAX_REMOTE_REQS 8
+#define MAX_PENDING_CLEAR_LOOKAT 8
+#define MAX_REMOTE_BADGES 24
+#define DWC_COOP_OUT_CAP 64
+#define DWC_COOP_MSG_LEN 112
+#define DWC_REMOTE_STALE_MS 1500u
+
+typedef struct RemoteFireRequest {
+    bool active;
+    bool steerAim;
+    bool isDshkSlider;
+    bool holdFire;
+    bool pendingSingleShot;
+    uint32_t humanId;
+    Vec3 targetWorldPos;
+    uint32_t lastEmptyClickTick;
+    uint32_t lastPacketTick;
+    int32_t aimMode;
+    bool autoReload;
+    bool tacticalReload;
+    bool disableAiAutoAim;
+} RemoteFireRequest;
+
+typedef struct RemoteBadgeSlot {
+    uint32_t humanId;
+    int32_t mode; /* 0=off, 1=direct-fire crosshair, 2=dshk suppress */
+} RemoteBadgeSlot;
+
+static RemoteFireRequest g_remoteReqs[MAX_REMOTE_REQS] = {0};
+static uint32_t g_pendingClearLookAts[MAX_PENDING_CLEAR_LOOKAT] = {0};
+static RemoteBadgeSlot g_remoteBadges[MAX_REMOTE_BADGES] = {0};
+static RemoteBadgeSlot g_hostLastSentBadges[MAX_REMOTE_BADGES] = {0};
+
+static char g_dwcCoopOut[DWC_COOP_OUT_CAP][DWC_COOP_MSG_LEN];
+static int g_dwcCoopOutHead = 0;
+static int g_dwcCoopOutTail = 0;
+static uint32_t g_dwcCoopLastSendTick = 0;
+static uint32_t g_dwcGuestLastFireSendTick = 0;
+static bool g_dwcGuestPrevSentActive = false;
+static uint32_t g_dwcGuestPrevSentHid = 0;
+static uint32_t g_dwcGuestPrevSentFlags = 0;
+static Vec3 g_dwcGuestPrevSentPos = {0.0f, 0.0f, 0.0f};
+static uint32_t g_dwcHostLastBadgeSyncTick = 0;
 
 /* Rate-limited log flags */
 static bool g_loggedRmbFire = false;
@@ -706,6 +772,15 @@ static void clear_all_runtime_state(void) {
     clear_pending_crouches();
     clear_all_dshk_suppress();
     memset(&g_req, 0, sizeof(g_req));
+    memset(g_remoteReqs, 0, sizeof(g_remoteReqs));
+    memset(g_pendingClearLookAts, 0, sizeof(g_pendingClearLookAts));
+    memset(g_remoteBadges, 0, sizeof(g_remoteBadges));
+    memset(g_hostLastSentBadges, 0, sizeof(g_hostLastSentBadges));
+    g_dwcCoopOutHead = 0;
+    g_dwcCoopOutTail = 0;
+    g_dwcGuestPrevSentActive = false;
+    g_dwcGuestPrevSentHid = 0;
+    g_dwcGuestPrevSentFlags = 0;
 }
 
 static int clear_lookat_and_pie_commands(void* humanServer) {
@@ -774,13 +849,369 @@ static bool is_mission_running_unpaused(void* gameClient, uint32_t ownerMask) {
     return true;
 }
 
+static bool dwc_coop_is_host(void) {
+    void* gs = g_ppGameServer ? *g_ppGameServer : NULL;
+    return gs != NULL;
+}
+
+static bool dwc_coop_is_multiplayer(void) {
+    void* gc = g_ppGameClient ? *g_ppGameClient : NULL;
+    if (!gc || g_offGameClientServer < 0 || g_offGcServerState < 0) return false;
+    void* gs = g_ppGameServer ? *g_ppGameServer : NULL;
+    if (gs) {
+        if (g_offGameServerClients < 0 || g_offServerClientState < 0 || g_szServerClient == 0) return false;
+        const uint8_t* clients = (const uint8_t*)gs + g_offGameServerClients;
+        int connected = 0;
+        for (int i = 0; i < 4; ++i) {
+            int32_t st = *(const int32_t*)(clients + (size_t)i * g_szServerClient + g_offServerClientState);
+            if (st >= 2) connected++;
+        }
+        return connected > 1;
+    }
+    int32_t gcSrvState = *(const int32_t*)((const uint8_t*)gc + g_offGameClientServer + g_offGcServerState);
+    return gcSrvState >= 2;
+}
+
+static bool dwc_coop_is_guest(void) {
+    return dwc_coop_is_multiplayer() && !dwc_coop_is_host();
+}
+
+static void dwc_coop_queue_msg(const char* msg) {
+    if (!msg || !msg[0] || !dwc_coop_is_multiplayer()) return;
+    int nextTail = (g_dwcCoopOutTail + 1) % DWC_COOP_OUT_CAP;
+    if (nextTail == g_dwcCoopOutHead) {
+        g_dwcCoopOutHead = (g_dwcCoopOutHead + 1) % DWC_COOP_OUT_CAP; /* drop oldest */
+    }
+    strncpy(g_dwcCoopOut[g_dwcCoopOutTail], msg, DWC_COOP_MSG_LEN - 1);
+    g_dwcCoopOut[g_dwcCoopOutTail][DWC_COOP_MSG_LEN - 1] = '\0';
+    g_dwcCoopOutTail = nextTail;
+}
+
+static void dwc_coop_tick_send(void) {
+    if (!g_fnNetSendChatMessage || !dwc_coop_is_multiplayer()) {
+        g_dwcCoopOutHead = g_dwcCoopOutTail = 0;
+        return;
+    }
+    void* gc = g_ppGameClient ? *g_ppGameClient : NULL;
+    if (!gc) return;
+    uint32_t now = GetTickCount();
+    int sent = 0;
+    while (g_dwcCoopOutHead != g_dwcCoopOutTail && sent < 3) {
+        if (sent > 0 && (now - g_dwcCoopLastSendTick) < 15u) break;
+        g_fnNetSendChatMessage(gc, g_dwcCoopOut[g_dwcCoopOutHead]);
+        g_dwcCoopOutHead = (g_dwcCoopOutHead + 1) % DWC_COOP_OUT_CAP;
+        g_dwcCoopLastSendTick = now;
+        sent++;
+    }
+}
+
+static void queue_remote_clear_lookat(uint32_t humanId) {
+    if (humanId == 0) return;
+    for (int i = 0; i < MAX_PENDING_CLEAR_LOOKAT; ++i) {
+        if (g_pendingClearLookAts[i] == humanId) return;
+    }
+    for (int i = 0; i < MAX_PENDING_CLEAR_LOOKAT; ++i) {
+        if (g_pendingClearLookAts[i] == 0) {
+            g_pendingClearLookAts[i] = humanId;
+            return;
+        }
+    }
+}
+
+static bool has_any_pending_clear_lookat(void) {
+    if (g_pendingClearLookAtHumanId != 0) return true;
+    for (int i = 0; i < MAX_PENDING_CLEAR_LOOKAT; ++i) {
+        if (g_pendingClearLookAts[i] != 0) return true;
+    }
+    return false;
+}
+
+static RemoteFireRequest* find_or_alloc_remote_req(uint32_t humanId, bool create) {
+    if (humanId == 0) return NULL;
+    int freeIdx = -1;
+    for (int i = 0; i < MAX_REMOTE_REQS; ++i) {
+        if (g_remoteReqs[i].humanId == humanId) return &g_remoteReqs[i];
+        if (freeIdx < 0 && !g_remoteReqs[i].active) freeIdx = i;
+    }
+    if (!create || freeIdx < 0) return NULL;
+    memset(&g_remoteReqs[freeIdx], 0, sizeof(g_remoteReqs[freeIdx]));
+    g_remoteReqs[freeIdx].humanId = humanId;
+    return &g_remoteReqs[freeIdx];
+}
+
+static bool has_any_active_remote_req(void) {
+    for (int i = 0; i < MAX_REMOTE_REQS; ++i) {
+        if (g_remoteReqs[i].active) return true;
+    }
+    return false;
+}
+
+static void set_remote_badge(uint32_t humanId, int32_t mode) {
+    if (humanId == 0) return;
+    int freeIdx = -1;
+    for (int i = 0; i < MAX_REMOTE_BADGES; ++i) {
+        if (g_remoteBadges[i].humanId == humanId) {
+            if (mode <= 0) {
+                g_remoteBadges[i].humanId = 0;
+                g_remoteBadges[i].mode = 0;
+            } else {
+                g_remoteBadges[i].mode = mode;
+            }
+            return;
+        }
+        if (freeIdx < 0 && g_remoteBadges[i].humanId == 0) freeIdx = i;
+    }
+    if (mode > 0 && freeIdx >= 0) {
+        g_remoteBadges[freeIdx].humanId = humanId;
+        g_remoteBadges[freeIdx].mode = mode;
+    }
+}
+
+static void dwc_coop_send_guest_fire_state(bool force) {
+    if (!dwc_coop_is_guest()) return;
+    uint32_t now = GetTickCount();
+    uint32_t flags = 0;
+    if (g_req.active) flags |= 1u;
+    if (g_req.steerAim) flags |= 2u;
+    if (g_req.isDshkSlider) flags |= 4u;
+    if (g_req.holdFire) flags |= 8u;
+    if (g_req.pendingSingleShot) flags |= 16u;
+
+    uint32_t hid = g_req.active ? g_req.humanId : g_dwcGuestPrevSentHid;
+    if (!g_req.active && !g_dwcGuestPrevSentActive) return;
+
+    bool stateChanged = (g_req.active != g_dwcGuestPrevSentActive) ||
+                        (hid != g_dwcGuestPrevSentHid) ||
+                        (flags != g_dwcGuestPrevSentFlags);
+    float dx = g_req.targetWorldPos.x - g_dwcGuestPrevSentPos.x;
+    float dz = g_req.targetWorldPos.z - g_dwcGuestPrevSentPos.z;
+    bool posMoved = (dx * dx + dz * dz) > 0.04f;
+
+    if (!force && !stateChanged) {
+        if (!g_req.active) return;
+        uint32_t minInterval = posMoved ? 50u : 250u;
+        if ((now - g_dwcGuestLastFireSendTick) < minInterval) return;
+    }
+
+    char msg[DWC_COOP_MSG_LEN];
+    snprintf(msg, sizeof(msg), "\x01" "DF%u,%u,%.2f,%.2f,%d,%d,%d,%d",
+             hid, flags, g_req.targetWorldPos.x, g_req.targetWorldPos.z,
+             g_optAimMode, g_optAutoReload ? 1 : 0, g_optTacticalReload ? 1 : 0,
+             g_optDisableAiAutoAim ? 1 : 0);
+    dwc_coop_queue_msg(msg);
+
+    /* Single-shot tap has been transmitted; clear locally so we don't re-send it */
+    if (g_req.pendingSingleShot) g_req.pendingSingleShot = false;
+
+    g_dwcGuestLastFireSendTick = now;
+    g_dwcGuestPrevSentActive = g_req.active;
+    g_dwcGuestPrevSentHid = g_req.active ? g_req.humanId : 0;
+    g_dwcGuestPrevSentFlags = flags & ~16u;
+    g_dwcGuestPrevSentPos = g_req.targetWorldPos;
+}
+
+static void dwc_coop_host_broadcast_badges(void) {
+    if (!dwc_coop_is_multiplayer() || !dwc_coop_is_host()) return;
+    uint32_t now = GetTickCount();
+    if ((now - g_dwcHostLastBadgeSyncTick) < 120u) return;
+    g_dwcHostLastBadgeSyncTick = now;
+
+    RemoteBadgeSlot cur[MAX_REMOTE_BADGES];
+    memset(cur, 0, sizeof(cur));
+    int curCount = 0;
+
+    /* Helper lambda-like macro to record a badge mode (2=suppress overrides 1=direct-fire) */
+    #define ADD_CUR_BADGE(HID, MODE) do { \
+        uint32_t _h = (HID); int32_t _m = (MODE); \
+        if (_h != 0 && _m > 0) { \
+            int _f = -1; \
+            for (int _k = 0; _k < curCount; ++_k) { if (cur[_k].humanId == _h) { _f = _k; break; } } \
+            if (_f >= 0) { if (_m > cur[_f].mode) cur[_f].mode = _m; } \
+            else if (curCount < MAX_REMOTE_BADGES) { cur[curCount].humanId = _h; cur[curCount].mode = _m; curCount++; } \
+        } \
+    } while (0)
+
+    if (g_req.active) ADD_CUR_BADGE(g_req.humanId, 1);
+    if (g_toggleAimHumanId != 0) ADD_CUR_BADGE(g_toggleAimHumanId, 1);
+    for (int i = 0; i < MAX_REMOTE_REQS; ++i) {
+        if (g_remoteReqs[i].active) ADD_CUR_BADGE(g_remoteReqs[i].humanId, 1);
+    }
+    for (int i = 0; i < MAX_DSHK_SUPPRESS; ++i) {
+        if (g_dshkSuppress[i].humanId != 0) ADD_CUR_BADGE(g_dshkSuppress[i].humanId, 2);
+    }
+    #undef ADD_CUR_BADGE
+
+    /* Send diffs for cleared badges */
+    for (int i = 0; i < MAX_REMOTE_BADGES; ++i) {
+        uint32_t prevHid = g_hostLastSentBadges[i].humanId;
+        if (prevHid == 0) continue;
+        bool stillPresent = false;
+        for (int j = 0; j < curCount; ++j) {
+            if (cur[j].humanId == prevHid) { stillPresent = true; break; }
+        }
+        if (!stillPresent) {
+            char msg[DWC_COOP_MSG_LEN];
+            snprintf(msg, sizeof(msg), "\x01" "DB%u,0", prevHid);
+            dwc_coop_queue_msg(msg);
+        }
+    }
+    /* Send diffs for new or changed badges */
+    for (int j = 0; j < curCount; ++j) {
+        int32_t prevMode = 0;
+        for (int i = 0; i < MAX_REMOTE_BADGES; ++i) {
+            if (g_hostLastSentBadges[i].humanId == cur[j].humanId) {
+                prevMode = g_hostLastSentBadges[i].mode;
+                break;
+            }
+        }
+        if (prevMode != cur[j].mode) {
+            char msg[DWC_COOP_MSG_LEN];
+            snprintf(msg, sizeof(msg), "\x01" "DB%u,%d", cur[j].humanId, cur[j].mode);
+            dwc_coop_queue_msg(msg);
+        }
+    }
+    memcpy(g_hostLastSentBadges, cur, sizeof(cur));
+}
+
+static void dwc_coop_handle_packet(const char* payload) {
+    if (!payload || payload[0] != '\x01' || payload[1] != 'D') return;
+    char tag = payload[2];
+    const char* body = payload + 3;
+
+    if (tag == 'B') {
+        /* Host -> All: visual badge sync "\x01DB<hid>,<mode>" */
+        unsigned int hid = 0;
+        int mode = 0;
+        if (sscanf(body, "%u,%d", &hid, &mode) == 2 && hid != 0) {
+            set_remote_badge((uint32_t)hid, mode);
+        }
+        return;
+    }
+
+    /* Remaining packets are Guest -> Host server commands */
+    if (!dwc_coop_is_host()) return;
+
+    if (tag == 'F') {
+        unsigned int hid = 0, flags = 0;
+        float wx = 0.0f, wz = 0.0f;
+        int aimMode = 0, autoRel = 1, tacRel = 1, noAi = 1;
+        int parsed = sscanf(body, "%u,%u,%f,%f,%d,%d,%d,%d",
+                            &hid, &flags, &wx, &wz, &aimMode, &autoRel, &tacRel, &noAi);
+        if (parsed >= 4 && hid != 0) {
+            bool active = (flags & 1u) != 0;
+            RemoteFireRequest* rr = find_or_alloc_remote_req((uint32_t)hid, active);
+            if (rr) {
+                rr->active = active;
+                rr->steerAim = (flags & 2u) != 0;
+                rr->isDshkSlider = (flags & 4u) != 0;
+                rr->holdFire = (flags & 8u) != 0;
+                if ((flags & 16u) != 0) rr->pendingSingleShot = true;
+                rr->targetWorldPos.x = wx;
+                rr->targetWorldPos.y = 0.0f;
+                rr->targetWorldPos.z = wz;
+                rr->lastPacketTick = GetTickCount();
+                if (parsed >= 8) {
+                    rr->aimMode = (aimMode == AIM_MODE_WAIT_MUZZLE) ? AIM_MODE_WAIT_MUZZLE : AIM_MODE_FREE_CURSOR;
+                    rr->autoReload = (autoRel != 0);
+                    rr->tacticalReload = (tacRel != 0);
+                    rr->disableAiAutoAim = (noAi != 0);
+                }
+                if (!active) {
+                    rr->pendingSingleShot = false;
+                }
+            }
+        }
+    } else if (tag == 'R') {
+        unsigned int hid = 0;
+        if (sscanf(body, "%u", &hid) == 1 && hid != 0) {
+            queue_tactical_reload((uint32_t)hid);
+        }
+    } else if (tag == 'C') {
+        unsigned int hid = 0;
+        if (sscanf(body, "%u", &hid) == 1 && hid != 0) {
+            queue_crouch_toggle((uint32_t)hid);
+        }
+    } else if (tag == 'L') {
+        unsigned int hid = 0;
+        if (sscanf(body, "%u", &hid) == 1 && hid != 0) {
+            queue_remote_clear_lookat((uint32_t)hid);
+        }
+    } else if (tag == 'S') {
+        unsigned int hid = 0;
+        int on = 0, bRounds = 5, bPause = 500, autoRel = 1, tacRel = 1;
+        int parsed = sscanf(body, "%u,%d,%d,%d,%d,%d", &hid, &on, &bRounds, &bPause, &autoRel, &tacRel);
+        if (parsed >= 2 && hid != 0) {
+            int idx = find_dshk_suppress_slot((uint32_t)hid);
+            if (!on) {
+                if (idx >= 0) memset(&g_dshkSuppress[idx], 0, sizeof(g_dshkSuppress[idx]));
+            } else {
+                if (idx < 0) {
+                    for (int i = 0; i < MAX_DSHK_SUPPRESS; ++i) {
+                        if (g_dshkSuppress[i].humanId == 0) { idx = i; break; }
+                    }
+                }
+                if (idx >= 0) {
+                    memset(&g_dshkSuppress[idx], 0, sizeof(g_dshkSuppress[idx]));
+                    g_dshkSuppress[idx].humanId = (uint32_t)hid;
+                    g_dshkSuppress[idx].isRemote = true;
+                    g_dshkSuppress[idx].burstRounds = clamp_dshk_burst_rounds(bRounds);
+                    g_dshkSuppress[idx].burstPauseMs = clamp_dshk_burst_pause_ms(bPause);
+                    g_dshkSuppress[idx].autoReload = (autoRel != 0);
+                    g_dshkSuppress[idx].tacticalReload = (tacRel != 0);
+                }
+            }
+        }
+    }
+}
+
+static int hook_net_process_command_pre(DK2ML_Regs* regs, void* user) {
+    (void)user;
+    void* gc = (void*)DK2ML_Arg(regs, 0);
+    regs->scratch[0] = (uintptr_t)gc;
+    if (gc && g_offGameClientNumChatMsgs >= 0) {
+        regs->scratch[1] = (uint64_t)(*(const int32_t*)((const uint8_t*)gc + g_offGameClientNumChatMsgs));
+    } else {
+        regs->scratch[1] = 0;
+    }
+    return DK2ML_CALL_ORIGINAL;
+}
+
+static void hook_net_process_command_post(DK2ML_Regs* regs, void* user) {
+    (void)user;
+    void* gc = (void*)(uintptr_t)regs->scratch[0];
+    if (!gc || g_offGameClientChatMsgs < 0 || g_offGameClientNumChatMsgs < 0 ||
+        g_offChatMsgTxt < 0 || g_szChatMsg == 0) return;
+
+    int32_t prevNum = (int32_t)regs->scratch[1];
+    int32_t* pNum = (int32_t*)((uint8_t*)gc + g_offGameClientNumChatMsgs);
+    int32_t curNum = *pNum;
+    if (curNum <= 0 || curNum > 32) return;
+    if (curNum < prevNum) return;
+
+    uint8_t* msgs = (uint8_t*)gc + g_offGameClientChatMsgs;
+    int32_t idx = curNum - 1;
+    const char* txt = (const char*)(msgs + (size_t)idx * g_szChatMsg + g_offChatMsgTxt);
+    if (txt && txt[0]) {
+        const char* p = strstr(txt, "\x01" "D");
+        if (p) {
+            dwc_coop_handle_packet(p);
+            /* Swallow our silent protocol packet so it never appears in the chat HUD */
+            *pNum = curNum - 1;
+        }
+    }
+}
+
 static bool is_friendly_live_client_human(const void* human) {
     if (!human) return false;
     float hp = *(const float*)((const uint8_t*)human + g_offEntityHealth);
     if (!(hp > 0.0f)) return false;
     uint32_t ownerMask = *(const uint32_t*)((const uint8_t*)human + g_offHumanClientOwnerMask);
     uint8_t controlable = *(const uint8_t*)((const uint8_t*)human + g_offHumanClientControlable);
-    return ownerMask != 0 && controlable != 0;
+    if (ownerMask == 0 || controlable == 0) return false;
+    if (g_fnCanLocalClientControl && dwc_coop_is_multiplayer()) {
+        if (!g_fnCanLocalClientControl(human)) return false;
+    }
+    return true;
 }
 
 static void* get_rclick_drag_human(void* gameClient, void* gameInput) {
@@ -1317,6 +1748,10 @@ static void draw_badge_for_human(void* gameClient, void* dl, Vec2 displaySize, f
 
 static void on_frame(const DK2ML_Event* ev, void* user) {
     (void)user;
+    if (ev && ev->newState == g_gameStateRunning) {
+        dwc_coop_tick_send();
+        dwc_coop_host_broadcast_badges();
+    }
     if (!g_optEnabled || !g_optShowIndicator || !g_hudAvailable) return;
     if (!ev || ev->newState != g_gameStateRunning) return;
 
@@ -1333,9 +1768,9 @@ static void on_frame(const DK2ML_Event* ev, void* user) {
      *   2. Any mounted DShK gunner(s) with double-click suppressive fire active
      *      (native suppressive-fire icon)
      */
-    const void* badgeHumans[MAX_DSHK_SUPPRESS + 1];
-    uint32_t badgeIds[MAX_DSHK_SUPPRESS + 1];
-    bool badgeIsSuppress[MAX_DSHK_SUPPRESS + 1];
+    const void* badgeHumans[MAX_DSHK_SUPPRESS + MAX_REMOTE_BADGES + 1];
+    uint32_t badgeIds[MAX_DSHK_SUPPRESS + MAX_REMOTE_BADGES + 1];
+    bool badgeIsSuppress[MAX_DSHK_SUPPRESS + MAX_REMOTE_BADGES + 1];
     int badgeCount = 0;
 
     void* targetHuman = NULL;
@@ -1392,6 +1827,27 @@ static void on_frame(const DK2ML_Event* ev, void* user) {
             badgeHumans[badgeCount] = h;
             badgeIds[badgeCount] = sid;
             badgeIsSuppress[badgeCount] = true;
+            badgeCount++;
+        }
+    }
+
+    if (dwc_coop_is_multiplayer()) {
+        for (int i = 0; i < MAX_REMOTE_BADGES; ++i) {
+            uint32_t rid = g_remoteBadges[i].humanId;
+            int32_t rmode = g_remoteBadges[i].mode;
+            if (rid == 0 || rmode <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < badgeCount; ++j) {
+                if (badgeIds[j] == rid) { dup = true; break; }
+            }
+            if (dup) continue;
+            void* h = pool_lookup(gameClient, rid, g_ppHumanClientType ? *g_ppHumanClientType : NULL);
+            if (!h) continue;
+            float hp = *(const float*)((const uint8_t*)h + g_offEntityHealth);
+            if (!(hp > 0.0f)) continue;
+            badgeHumans[badgeCount] = h;
+            badgeIds[badgeCount] = rid;
+            badgeIsSuppress[badgeCount] = (rmode == 2);
             badgeCount++;
         }
     }
@@ -1586,7 +2042,13 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
         }
         if (reloadTarget) {
             uint32_t rid = *(const uint32_t*)((const uint8_t*)reloadTarget + g_offEntityId);
-            queue_tactical_reload(rid);
+            if (dwc_coop_is_guest()) {
+                char msg[DWC_COOP_MSG_LEN];
+                snprintf(msg, sizeof(msg), "\x01" "DR%u", rid);
+                dwc_coop_queue_msg(msg);
+            } else {
+                queue_tactical_reload(rid);
+            }
             if (!g_loggedTacticalReload) {
                 char rBindBuf[64];
                 format_reload_keybind(rBindBuf, sizeof(rBindBuf));
@@ -1614,7 +2076,13 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
             uint32_t mountedId = *(const uint32_t*)((const uint8_t*)crouchTarget + g_offHumanClientMountedId);
             if (mountedId == 0) {
                 uint32_t cid = *(const uint32_t*)((const uint8_t*)crouchTarget + g_offEntityId);
-                queue_crouch_toggle(cid);
+                if (dwc_coop_is_guest()) {
+                    char msg[DWC_COOP_MSG_LEN];
+                    snprintf(msg, sizeof(msg), "\x01" "DC%u", cid);
+                    dwc_coop_queue_msg(msg);
+                } else {
+                    queue_crouch_toggle(cid);
+                }
                 if (!g_loggedCrouchToggle) {
                     char cBindBuf[64];
                     format_crouch_keybind(cBindBuf, sizeof(cBindBuf));
@@ -1647,7 +2115,13 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
             g_toggleAimHumanId = 0;
         } else if (selId != 0) {
             g_toggleAimHumanId = selId;
-            g_pendingClearLookAtHumanId = selId;
+            if (dwc_coop_is_guest()) {
+                char msg[DWC_COOP_MSG_LEN];
+                snprintf(msg, sizeof(msg), "\x01" "DL%u", selId);
+                dwc_coop_queue_msg(msg);
+            } else {
+                g_pendingClearLookAtHumanId = selId;
+            }
             if (!g_loggedToggleAim) {
                 char bindBuf[64];
                 format_keybind(bindBuf, sizeof(bindBuf));
@@ -1683,6 +2157,7 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
                                    g_dshkSliderHumanId, mountedId);
                     }
                 }
+                dwc_coop_send_guest_fire_state(rmbJustDown);
                 return DK2ML_CALL_ORIGINAL;
             }
         }
@@ -1714,6 +2189,7 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
                     g_api->Log("RMB-aim + LMB manual fire triggered (human=%u)", hid);
                 }
             }
+            dwc_coop_send_guest_fire_state(lmbJustDown);
             return DK2ML_CALL_ORIGINAL;
         }
     }
@@ -1740,6 +2216,7 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
                 if (lmbJustDown) {
                     g_req.pendingSingleShot = true;
                 }
+                dwc_coop_send_guest_fire_state(lmbJustDown);
                 return DK2ML_CALL_ORIGINAL;
             }
         }
@@ -1751,6 +2228,7 @@ static int hook_game_input_update_pre(DK2ML_Regs* regs, void* user) {
     g_req.isDshkSlider = false;
     g_req.holdFire = false;
     g_req.pendingSingleShot = false;
+    dwc_coop_send_guest_fire_state(false);
     return DK2ML_CALL_ORIGINAL;
 }
 
@@ -1864,6 +2342,15 @@ static int hook_slider_cursor_down_pre(DK2ML_Regs* regs, void* user) {
             g_dshkLastClickHumanId == ownerId &&
             (now - g_dshkLastClickTick) <= intervalMs) {
             bool activeNow = toggle_dshk_suppress(ownerId);
+            if (dwc_coop_is_guest()) {
+                char msg[DWC_COOP_MSG_LEN];
+                snprintf(msg, sizeof(msg), "\x01" "DS%u,%d,%d,%d,%d,%d",
+                         ownerId, activeNow ? 1 : 0,
+                         clamp_dshk_burst_rounds(g_optDshkBurstRounds),
+                         clamp_dshk_burst_pause_ms(g_optDshkBurstPauseMs),
+                         g_optAutoReload ? 1 : 0, g_optTacticalReload ? 1 : 0);
+                dwc_coop_queue_msg(msg);
+            }
             g_dshkLastClickSlider = NULL;
             g_dshkLastClickHumanId = 0;
             g_dshkLastClickTick = 0;
@@ -1900,15 +2387,22 @@ static int hook_slider_cursor_up_pre(DK2ML_Regs* regs, void* user) {
 /* --- Hook 7: AI::BrainPlayer::Think (suppress AI auto-aim/engage for directly controlled unit only) --- */
 static bool is_unit_under_direct_control(uint32_t humanId) {
     if (humanId == 0) return false;
-    if (g_req.active && g_req.humanId == humanId) return true;
-    if (g_toggleAimHumanId != 0 && g_toggleAimHumanId == humanId) return true;
-    if (g_optDshkSuppressToggle && is_dshk_suppress_active(humanId)) return true;
+    if (g_optDisableAiAutoAim) {
+        if (g_req.active && g_req.humanId == humanId) return true;
+        if (g_toggleAimHumanId != 0 && g_toggleAimHumanId == humanId) return true;
+        if (g_optDshkSuppressToggle && is_dshk_suppress_active(humanId)) return true;
+    }
+    for (int i = 0; i < MAX_REMOTE_REQS; ++i) {
+        if (g_remoteReqs[i].active && g_remoteReqs[i].humanId == humanId && g_remoteReqs[i].disableAiAutoAim) {
+            return true;
+        }
+    }
     return false;
 }
 
 static int hook_brain_player_think_pre(DK2ML_Regs* regs, void* user) {
     (void)user;
-    if (!g_optEnabled || !g_optDisableAiAutoAim) return DK2ML_CALL_ORIGINAL;
+    if (!g_optEnabled) return DK2ML_CALL_ORIGINAL;
 
     void* brain = (void*)DK2ML_Arg(regs, 0);
     if (!brain) return DK2ML_CALL_ORIGINAL;
@@ -1927,7 +2421,7 @@ static int hook_brain_player_think_pre(DK2ML_Regs* regs, void* user) {
 /* --- Hook 6: Human_Server::Update (post-hook: server aiming, manual firing, reload, crouch & DShK suppress) --- */
 static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFriendly, uint32_t mountedId, int32_t dtMs) {
     DshkSuppressSlot* slot = &g_dshkSuppress[slotIdx];
-    if (!aliveFriendly || mountedId == 0 || !g_optDshkSuppressToggle) {
+    if (!aliveFriendly || mountedId == 0 || (!slot->isRemote && !g_optDshkSuppressToggle)) {
         memset(slot, 0, sizeof(*slot));
         return;
     }
@@ -1964,8 +2458,10 @@ static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFrien
             build_shoot_params(shootBuf, 30.0f);
             g_fnCmdFirearmShoot(human, shootBuf);
         }
-        if (g_optAutoReload) {
-            if (g_optTacticalReload && g_fnFirearmReload) {
+        bool useAutoRel = slot->isRemote ? slot->autoReload : g_optAutoReload;
+        bool useTacRel = slot->isRemote ? slot->tacticalReload : g_optTacticalReload;
+        if (useAutoRel) {
+            if (useTacRel && g_fnFirearmReload) {
                 try_start_tactical_reload_now(human);
             } else if (!g_fnTryFindQueuedCommand(human, (int)g_cmdFirearmReload)) {
                 g_fnCreateQueueCommand(human, (int)g_cmdFirearmReload, g_fnProcessCmdFirearmReload, NULL);
@@ -1977,8 +2473,8 @@ static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFrien
         return;
     }
 
-    int burstLimit = clamp_dshk_burst_rounds(g_optDshkBurstRounds);
-    int pauseMs = clamp_dshk_burst_pause_ms(g_optDshkBurstPauseMs);
+    int burstLimit = slot->isRemote ? clamp_dshk_burst_rounds(slot->burstRounds) : clamp_dshk_burst_rounds(g_optDshkBurstRounds);
+    int pauseMs = slot->isRemote ? clamp_dshk_burst_pause_ms(slot->burstPauseMs) : clamp_dshk_burst_pause_ms(g_optDshkBurstPauseMs);
     if (burstLimit > 0) {
         if (slot->burstPauseRemainMs > pauseMs) {
             slot->burstPauseRemainMs = pauseMs;
@@ -2011,7 +2507,7 @@ static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFrien
 static int hook_human_server_update_pre(DK2ML_Regs* regs, void* user) {
     (void)user;
     bool needPost = g_optEnabled &&
-                    (g_req.active || g_pendingClearLookAtHumanId != 0 ||
+                    (g_req.active || has_any_active_remote_req() || has_any_pending_clear_lookat() ||
                      has_any_pending_reload() || has_any_pending_crouch() || has_any_dshk_suppress());
     regs->scratch[0] = needPost ? DK2ML_Arg(regs, 0) : 0;
     return DK2ML_CALL_ORIGINAL;
@@ -2032,14 +2528,22 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
 
     /* Undo any Look-At / Slicing-the-Pie commands as soon as DWC is enabled on
      * this unit (runs even if dt == 0 while paused so HUD markers clear right away). */
+    bool shouldClearLookAt = false;
     if (g_pendingClearLookAtHumanId != 0 && hid == g_pendingClearLookAtHumanId) {
         g_pendingClearLookAtHumanId = 0;
-        if (aliveFriendly) {
-            int removed = clear_lookat_and_pie_commands(human);
-            if (!g_loggedClearLookAt && removed > 0) {
-                g_loggedClearLookAt = true;
-                g_api->Log("Cleared %d Look-At/Pie waypoint(s) on trooper %u upon DWC activation", removed, hid);
-            }
+        shouldClearLookAt = true;
+    }
+    for (int i = 0; i < MAX_PENDING_CLEAR_LOOKAT; ++i) {
+        if (g_pendingClearLookAts[i] == hid) {
+            g_pendingClearLookAts[i] = 0;
+            shouldClearLookAt = true;
+        }
+    }
+    if (shouldClearLookAt && aliveFriendly) {
+        int removed = clear_lookat_and_pie_commands(human);
+        if (!g_loggedClearLookAt && removed > 0) {
+            g_loggedClearLookAt = true;
+            g_api->Log("Cleared %d Look-At/Pie waypoint(s) on trooper %u upon DWC activation", removed, hid);
         }
     }
 
@@ -2082,11 +2586,61 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
         process_dshk_suppress_tick(human, dshkSuppSlot, aliveFriendly, mountedId, dt);
     }
 
-    if (!g_req.active || hid != g_req.humanId) return;
+    /* Select active direct-fire request: local Host g_req or remote Guest g_remoteReqs[] */
+    bool isRemoteReq = false;
+    RemoteFireRequest* remoteReq = NULL;
+    bool reqSteerAim = false;
+    bool reqIsDshkSlider = false;
+    bool reqHoldFire = false;
+    bool* pPendingSingle = NULL;
+    uint32_t* pLastEmptyTick = NULL;
+    Vec3 reqTargetPos = {0.0f, 0.0f, 0.0f};
+    int32_t effAimMode = g_optAimMode;
+    bool effAutoReload = g_optAutoReload;
+    bool effTacReload = g_optTacticalReload;
+
+    if (g_req.active && hid == g_req.humanId) {
+        reqSteerAim = g_req.steerAim;
+        reqIsDshkSlider = g_req.isDshkSlider;
+        reqHoldFire = g_req.holdFire;
+        pPendingSingle = &g_req.pendingSingleShot;
+        pLastEmptyTick = &g_req.lastEmptyClickTick;
+        reqTargetPos = g_req.targetWorldPos;
+    } else {
+        uint32_t nowTick = GetTickCount();
+        for (int i = 0; i < MAX_REMOTE_REQS; ++i) {
+            if (!g_remoteReqs[i].active) continue;
+            if ((nowTick - g_remoteReqs[i].lastPacketTick) > DWC_REMOTE_STALE_MS) {
+                g_remoteReqs[i].active = false;
+                g_remoteReqs[i].pendingSingleShot = false;
+                continue;
+            }
+            if (g_remoteReqs[i].humanId == hid) {
+                remoteReq = &g_remoteReqs[i];
+                isRemoteReq = true;
+                reqSteerAim = remoteReq->steerAim;
+                reqIsDshkSlider = remoteReq->isDshkSlider;
+                reqHoldFire = remoteReq->holdFire;
+                pPendingSingle = &remoteReq->pendingSingleShot;
+                pLastEmptyTick = &remoteReq->lastEmptyClickTick;
+                reqTargetPos = remoteReq->targetWorldPos;
+                effAimMode = remoteReq->aimMode;
+                effAutoReload = remoteReq->autoReload;
+                effTacReload = remoteReq->tacticalReload;
+                break;
+            }
+        }
+        if (!isRemoteReq) return;
+    }
 
     if (!aliveFriendly) {
-        g_req.active = false;
-        g_req.pendingSingleShot = false;
+        if (isRemoteReq && remoteReq) {
+            remoteReq->active = false;
+            remoteReq->pendingSingleShot = false;
+        } else {
+            g_req.active = false;
+            g_req.pendingSingleShot = false;
+        }
         return;
     }
 
@@ -2096,9 +2650,9 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
     float distToCursor = 20.0f;
     bool hasCursorDir = false;
 
-    if (!g_req.isDshkSlider) {
-        float dx = g_req.targetWorldPos.x - humanOrigin->x;
-        float dz = g_req.targetWorldPos.z - humanOrigin->z;
+    if (!reqIsDshkSlider) {
+        float dx = reqTargetPos.x - humanOrigin->x;
+        float dz = reqTargetPos.z - humanOrigin->z;
         float dist = sqrtf(dx * dx + dz * dz);
         if (dist > 0.15f) {
             dirToCursor.x = dx / dist;
@@ -2110,7 +2664,7 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
     }
 
     /* Clamp aim inside DShK traverse arc if steering a mounted gunner via Mode B */
-    if (hasCursorDir && mountedId != 0 && g_req.steerAim) {
+    if (hasCursorDir && mountedId != 0 && reqSteerAim) {
         void* mw = pool_lookup(gameServer, mountedId, g_ppMountedServerType ? *g_ppMountedServerType : NULL);
         if (mw) {
             Vec2 centerFwd = *(const Vec2*)((const uint8_t*)mw + g_offMountedServerCenterFwd);
@@ -2123,25 +2677,25 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
     }
 
     /* Steer trooper aim toward cursor in Mode B (and during active firing in Mode A) */
-    if (g_req.steerAim && hasCursorDir) {
+    if (reqSteerAim && hasCursorDir) {
         g_fnCmdLookInDirection(human, &dirToCursor);
         g_fnCmdAimInDirection(human, &dirToCursor);
     }
 
     /* Handle trigger pull (tap or hold) */
-    if (!g_req.holdFire && !g_req.pendingSingleShot) {
+    if (!reqHoldFire && !(*pPendingSingle)) {
         return;
     }
 
     void* firearm = *(void**)((uint8_t*)human + g_offHumanServerEquippedItem);
     if (!firearm) {
-        g_req.pendingSingleShot = false;
+        *pPendingSingle = false;
         return;
     }
 
     const void* tmpl = *(const void* const*)((const uint8_t*)firearm + g_offEqpTemplate);
     if (!tmpl || *(const int32_t*)((const uint8_t*)tmpl + g_offEqpTmplType) != (int32_t)g_eqpTypeFirearm) {
-        g_req.pendingSingleShot = false;
+        *pPendingSingle = false;
         return;
     }
 
@@ -2160,19 +2714,19 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
 
     /* Empty magazine handling: play dry click (rate-limited) + optional auto-reload */
     if (g_fnFirearmIsEmpty(firearm)) {
-        bool wasTap = g_req.pendingSingleShot;
-        g_req.pendingSingleShot = false;
+        bool wasTap = *pPendingSingle;
+        *pPendingSingle = false;
 
         uint32_t now = GetTickCount();
-        if (wasTap || (now - g_req.lastEmptyClickTick) >= EMPTY_CLICK_COOLDOWN_MS) {
-            g_req.lastEmptyClickTick = now;
+        if (wasTap || (now - *pLastEmptyTick) >= EMPTY_CLICK_COOLDOWN_MS) {
+            *pLastEmptyTick = now;
             _Alignas(16) uint8_t shootBuf[FIREARM_SHOOT_BUF_MAX];
             build_shoot_params(shootBuf, distToCursor);
             g_fnCmdFirearmShoot(human, shootBuf);
         }
 
-        if (g_optAutoReload) {
-            if (g_optTacticalReload && g_fnFirearmReload) {
+        if (effAutoReload) {
+            if (effTacReload && g_fnFirearmReload) {
                 try_start_tactical_reload_now(human);
             } else if (!g_fnTryFindQueuedCommand(human, (int)g_cmdFirearmReload)) {
                 g_fnCreateQueueCommand(human, (int)g_cmdFirearmReload, g_fnProcessCmdFirearmReload, NULL);
@@ -2186,7 +2740,7 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
 
     /* Mode 1 (Wait for Muzzle Alignment): wait until trooper turns onto cursor
      * (DShK slider mode already aims straight down the barrel, so fire immediately). */
-    if (g_optAimMode == AIM_MODE_WAIT_MUZZLE && !g_req.isDshkSlider && hasCursorDir) {
+    if (effAimMode == AIM_MODE_WAIT_MUZZLE && !reqIsDshkSlider && hasCursorDir) {
         float cLen = sqrtf(aimCur->x * aimCur->x + aimCur->z * aimCur->z);
         if (cLen > 1e-4f) {
             float dot = (aimCur->x / cLen) * dirToCursor.x + (aimCur->z / cLen) * dirToCursor.z;
@@ -2202,7 +2756,7 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
     /* Mode 0 (Aim at Cursor / Free Fire) on unmounted troopers: fire straight
      * along dirToCursor immediately even while finishing turn; mounted DShK
      * always fires along its actual tripod barrel vector. */
-    bool overrideAim = (g_optAimMode == AIM_MODE_FREE_CURSOR && !g_req.isDshkSlider && mountedId == 0 && hasCursorDir);
+    bool overrideAim = (effAimMode == AIM_MODE_FREE_CURSOR && !reqIsDshkSlider && mountedId == 0 && hasCursorDir);
     Vec3 savedAimCur = *aimCur;
     if (overrideAim) {
         *aimCur = dirToCursor;
@@ -2216,11 +2770,11 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
     }
 
     if (fired) {
-        g_req.pendingSingleShot = false;
+        *pPendingSingle = false;
         if (!g_loggedFirstShot) {
             g_loggedFirstShot = true;
-            g_api->Log("first manual shot fired (human=%u, mounted=%u, dshkSlider=%d, aimMode=%d)",
-                       hid, mountedId, g_req.isDshkSlider ? 1 : 0, g_optAimMode);
+            g_api->Log("first manual shot fired (human=%u, mounted=%u, dshkSlider=%d, aimMode=%d, remote=%d)",
+                       hid, mountedId, reqIsDshkSlider ? 1 : 0, effAimMode, isRemoteReq ? 1 : 0);
         }
     }
 }
@@ -2308,8 +2862,13 @@ static bool resolve_all_bindings(void) {
     if (!req_sym("GUI::Slider::OnCursorUp", &g_fnSliderOnCursorUp)) return false;
     if (!req_sym("Human_Server::Update", &g_fnHumanServerUpdate)) return false;
     if (!req_sym("AI::BrainPlayer::Think", &g_fnBrainPlayerThink)) return false;
+    if (!req_sym("?Net_ProcessCommand@GameClient@@AEAAXW4eServerCommand@@IAEBVBitPacker@@D@Z", &g_fnNetProcessCommand)) return false;
 
     /* Helper functions */
+    if (!req_sym("?Net_SendChatMessage@GameClient@@AEAAXPEBD@Z", &tmp)) return false;
+    g_fnNetSendChatMessage = (FnNetSendChatMessage)tmp;
+    if (!req_sym("Human_Client::Net_CanLocalClientControl", &tmp)) return false;
+    g_fnCanLocalClientControl = (FnCanLocalClientControl)tmp;
     if (!req_sym("GameGUI::IsAnyMenuOpened", &tmp)) return false;
     g_fnIsAnyMenuOpened = (FnIsAnyMenuOpened)tmp;
     if (!req_sym("GameClient::IsPaused", &tmp)) return false;
@@ -2344,6 +2903,8 @@ static bool resolve_all_bindings(void) {
 
     /* Type sizes */
     if (!req_size("sFirearmShoot", &g_szFirearmShoot)) return false;
+    if (!req_size("GameClient::MultiplayerChatMsg", &g_szChatMsg)) return false;
+    if (!req_size("sClient", &g_szServerClient)) return false;
     if (g_szFirearmShoot > FIREARM_SHOOT_BUF_MAX) {
         g_api->Log("sFirearmShoot size (%u) exceeds buffer", g_szFirearmShoot);
         return false;
@@ -2356,6 +2917,14 @@ static bool resolve_all_bindings(void) {
     if (!req_field("Entity_Common", "m_health", &g_offEntityHealth)) return false;
 
     if (!req_field("GameClient", "m_state", &g_offGameClientState)) return false;
+    if (!req_field("GameClient", "m_server", &g_offGameClientServer)) return false;
+    if (!req_field("GameClient", "m_chatMsgs", &g_offGameClientChatMsgs)) return false;
+    if (!req_field("GameClient", "m_numChatMsgs", &g_offGameClientNumChatMsgs)) return false;
+    if (!req_field("GameClient::Server", "state", &g_offGcServerState)) return false;
+    if (!req_field("GameClient::Server", "clientIndex", &g_offGcServerClientIndex)) return false;
+    if (!req_field("GameClient::MultiplayerChatMsg", "txt", &g_offChatMsgTxt)) return false;
+    if (!req_field("GameServer", "m_clients", &g_offGameServerClients)) return false;
+    if (!req_field("sClient", "state", &g_offServerClientState)) return false;
     if (!req_field("GameServer", "m_gameTimeFrameDT", &g_offGameServerFrameDT)) return false;
 
     if (!req_field("GameInput", "m_state", &g_offGameInputState)) return false;
@@ -2746,9 +3315,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
 
     api->Subscribe(DK2ML_EVENT_STATE_CHANGED, on_state_changed, NULL);
     api->Subscribe(DK2ML_EVENT_MAP_LOADED, on_map_loaded, NULL);
-    if (g_hudAvailable) {
-        api->Subscribe(DK2ML_EVENT_FRAME, on_frame, NULL);
-    }
+    api->Subscribe(DK2ML_EVENT_FRAME, on_frame, NULL);
 
     if (!install_hook(g_fnGameInputUpdate, hook_game_input_update_pre, NULL, "GameInput::Update")) return 1;
     if (!install_hook(g_fnCapturedRClickDrag, hook_captured_rclick_drag_pre, hook_captured_rclick_drag_post, "GameInput::Captured_RClickDrag")) return 1;
@@ -2762,6 +3329,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* api, const DK2ML_PluginInfo* 
     if (!install_hook(g_fnSliderOnCursorUp, hook_slider_cursor_up_pre, NULL, "GUI::Slider::OnCursorUp")) return 1;
     if (!install_hook(g_fnHumanServerUpdate, hook_human_server_update_pre, hook_human_server_update_post, "Human_Server::Update")) return 1;
     if (!install_hook(g_fnBrainPlayerThink, hook_brain_player_think_pre, NULL, "AI::BrainPlayer::Think")) return 1;
+    if (!install_hook(g_fnNetProcessCommand, hook_net_process_command_pre, hook_net_process_command_post, "GameClient::Net_ProcessCommand")) return 1;
 
     {
         char bindBuf[64];

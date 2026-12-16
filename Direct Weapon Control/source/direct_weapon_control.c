@@ -49,7 +49,7 @@
 #define MOD_NAME "Direct Weapon Control"
 #define MOD_VERSION "1.0.0"
 #define MOD_AUTHOR "Local"
-#define MOD_GAME_VERSION 114u
+#define MOD_GAME_VERSION 115u
 
 DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, MOD_NAME, MOD_VERSION, MOD_AUTHOR, "", MOD_GAME_VERSION);
 
@@ -88,11 +88,15 @@ typedef struct Vec4 {
 typedef void* (*FnGetType)(const void* self);
 typedef bool (*FnIsAnyMenuOpened)(void* gameGui);
 typedef bool (*FnIsPaused)(void* gameClient, uint32_t ownerMask);
+typedef bool (*FnServerIsGamePaused)(const void* gameServer);
+typedef bool (*FnWillRenderPauseEffect)(void* renderer);
 typedef void* (*FnGetSelectedHuman)(void* gameInput);
 typedef void (*FnConvertScreenToMapCoords)(void* gameClient, Vec3* outMapPos, float screenX, float screenY);
 typedef void (*FnCmdAimLookDir)(void* humanServer, const Vec3* dir);
 typedef bool (*FnCmdFirearmShoot)(void* humanServer, const void* shootParams);
+typedef void (*FnCmdFirearmReadyAim)(void* humanServer);
 typedef void (*FnFirearmReadyAim)(void* firearm);
+typedef bool (*FnFirearmFire)(void* firearm, const Vec3* shootOrigin, const Vec3* direction, float targetDist, float targetRadius, const void* shootParams);
 typedef bool (*FnFirearmIsEmpty)(const void* firearm);
 typedef bool (*FnFirearmIsMagazineFull)(const void* firearm);
 typedef void (*FnFirearmReload)(void* firearm, void* pAnimSet);
@@ -163,6 +167,7 @@ static void** g_ppGameClient = NULL;
 static void** g_ppGameServer = NULL;
 static void** g_ppGameInput = NULL;
 static void** g_ppGameGUI = NULL;
+static void** g_ppGameRenderer = NULL;
 static void** g_ppSelectedHuman = NULL;
 static void** g_ppHumanClientType = NULL;
 static void** g_ppHumanServerType = NULL;
@@ -193,12 +198,16 @@ static FnCanLocalClientControl g_fnCanLocalClientControl = NULL;
 
 static FnIsAnyMenuOpened g_fnIsAnyMenuOpened = NULL;
 static FnIsPaused g_fnIsPaused = NULL;
+static FnServerIsGamePaused g_fnServerIsGamePaused = NULL;
+static FnWillRenderPauseEffect g_fnWillRenderPauseEffect = NULL;
 static FnGetSelectedHuman g_fnGetSelectedHuman = NULL;
 static FnConvertScreenToMapCoords g_fnConvertScreenToMap = NULL;
 static FnCmdAimLookDir g_fnCmdLookInDirection = NULL;
 static FnCmdAimLookDir g_fnCmdAimInDirection = NULL;
 static FnCmdFirearmShoot g_fnCmdFirearmShoot = NULL;
+static FnCmdFirearmReadyAim g_fnCmdFirearmReadyAim = NULL;
 static FnFirearmReadyAim g_fnFirearmReadyAim = NULL;
+static FnFirearmFire g_fnFirearmFire = NULL;
 static FnFirearmIsEmpty g_fnFirearmIsEmpty = NULL;
 static FnFirearmIsMagazineFull g_fnFirearmIsMagazineFull = NULL;
 static FnFirearmReload g_fnFirearmReload = NULL;
@@ -240,6 +249,7 @@ static uint32_t g_szServerClient = 0;
 static int32_t g_offEntityPool = -1;
 static int32_t g_offEntityId = -1;
 static int32_t g_offEntityOrigin = -1;
+static int32_t g_offEntityUp = -1;
 static int32_t g_offEntityHealth = -1;
 
 static int32_t g_offGameClientState = -1;
@@ -288,6 +298,7 @@ static int32_t g_offMountedServerHalfArcDeg = -1;
 
 static int32_t g_offEqpTemplate = -1;
 static int32_t g_offEqpState = -1;
+static int32_t g_offFirearmMuzzleDist = -1;
 static int32_t g_offEqpTmplType = -1;
 
 static int32_t g_offShootDist = -1;
@@ -843,10 +854,63 @@ static bool is_mission_running_unpaused(void* gameClient, uint32_t ownerMask) {
 
     void* gameServer = g_ppGameServer ? *g_ppGameServer : NULL;
     if (gameServer) {
+        if (g_fnServerIsGamePaused && g_fnServerIsGamePaused(gameServer)) return false;
         int32_t dt = *(const int32_t*)((const uint8_t*)gameServer + g_offGameServerFrameDT);
         if (dt <= 0) return false;
+    } else if (!g_fnIsPaused && g_ppGameRenderer && *g_ppGameRenderer && g_fnWillRenderPauseEffect) {
+        if (g_fnWillRenderPauseEffect(*g_ppGameRenderer)) return false;
     }
     return true;
+}
+
+static void ready_human_firearm(void* human, void* firearm) {
+    if (g_fnCmdFirearmReadyAim) {
+        g_fnCmdFirearmReadyAim(human);
+    } else if (g_fnFirearmReadyAim) {
+        g_fnFirearmReadyAim(firearm);
+    }
+}
+
+static bool fire_human_firearm(void* human, const void* shootBuf) {
+    if (g_fnCmdFirearmShoot) {
+        return g_fnCmdFirearmShoot(human, shootBuf);
+    }
+    void* firearm = *(void**)((uint8_t*)human + g_offHumanServerEquippedItem);
+    if (!firearm || !g_fnFirearmFire) return false;
+
+    Vec3 dir = *(const Vec3*)((const uint8_t*)human + g_offHumanServerAimDir + g_offDirInterpCurrent);
+    float dLen = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (dLen < 1e-4f) return false;
+    dir.x /= dLen;
+    dir.y /= dLen;
+    dir.z /= dLen;
+
+    Vec3 origin = *(const Vec3*)((const uint8_t*)human + g_offEntityOrigin);
+    Vec3 up = *(const Vec3*)((const uint8_t*)human + g_offEntityUp);
+    float upLen = sqrtf(up.x * up.x + up.y * up.y + up.z * up.z);
+    if (upLen > 0.1f) {
+        up.x /= upLen;
+        up.y /= upLen;
+        up.z /= upLen;
+        float curH = origin.x * up.x + origin.y * up.y + origin.z * up.z;
+        if (curH < 0.5f) {
+            bool crouched = (*(const uint32_t*)((const uint8_t*)human + g_offHumanServerMoveFlags) & (uint32_t)g_moveFlagCrouched) != 0;
+            float h = crouched ? 0.85f : 1.35f;
+            origin.x += up.x * h;
+            origin.y += up.y * h;
+            origin.z += up.z * h;
+        }
+    }
+
+    float muzzleDist = *(const float*)((const uint8_t*)firearm + g_offFirearmMuzzleDist);
+    if (muzzleDist < 0.05f || muzzleDist > 1.8f) muzzleDist = 0.55f;
+    origin.x += dir.x * muzzleDist;
+    origin.y += dir.y * muzzleDist;
+    origin.z += dir.z * muzzleDist;
+
+    float targetDist = *(const float*)((const uint8_t*)shootBuf + g_offShootDist);
+    float targetRadius = *(const float*)((const uint8_t*)shootBuf + g_offShootRadius);
+    return g_fnFirearmFire(firearm, &origin, &dir, targetDist, targetRadius, shootBuf);
 }
 
 static bool dwc_coop_is_host(void) {
@@ -2441,7 +2505,7 @@ static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFrien
         return;
     }
     if (eqState == (int32_t)g_stateGuarded || eqState == (int32_t)g_stateReadiedToGuarded) {
-        g_fnFirearmReadyAim(firearm);
+        ready_human_firearm(human, firearm);
         return;
     }
     if (eqState != (int32_t)g_stateReadied) {
@@ -2456,7 +2520,7 @@ static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFrien
             slot->lastEmptyClickTick = now;
             _Alignas(16) uint8_t shootBuf[FIREARM_SHOOT_BUF_MAX];
             build_shoot_params(shootBuf, 30.0f);
-            g_fnCmdFirearmShoot(human, shootBuf);
+            fire_human_firearm(human, shootBuf);
         }
         bool useAutoRel = slot->isRemote ? slot->autoReload : g_optAutoReload;
         bool useTacRel = slot->isRemote ? slot->tacticalReload : g_optTacticalReload;
@@ -2495,7 +2559,7 @@ static void process_dshk_suppress_tick(void* human, int slotIdx, bool aliveFrien
     /* Fire strictly down the mounted DShK's actual barrel vector at cyclic rate */
     _Alignas(16) uint8_t shootBuf[FIREARM_SHOOT_BUF_MAX];
     build_shoot_params(shootBuf, 30.0f);
-    if (g_fnCmdFirearmShoot(human, shootBuf) && burstLimit > 0) {
+    if (fire_human_firearm(human, shootBuf) && burstLimit > 0) {
         slot->burstShotsFired++;
         if (slot->burstShotsFired >= burstLimit) {
             slot->burstShotsFired = 0;
@@ -2703,7 +2767,7 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
 
     /* If weapon is lowered/guarded, raise it immediately */
     if (eqState == (int32_t)g_stateGuarded || eqState == (int32_t)g_stateReadiedToGuarded) {
-        g_fnFirearmReadyAim(firearm);
+        ready_human_firearm(human, firearm);
         return;
     }
 
@@ -2722,7 +2786,7 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
             *pLastEmptyTick = now;
             _Alignas(16) uint8_t shootBuf[FIREARM_SHOOT_BUF_MAX];
             build_shoot_params(shootBuf, distToCursor);
-            g_fnCmdFirearmShoot(human, shootBuf);
+            fire_human_firearm(human, shootBuf);
         }
 
         if (effAutoReload) {
@@ -2763,7 +2827,7 @@ static void hook_human_server_update_post(DK2ML_Regs* regs, void* user) {
         *aimNext = dirToCursor;
     }
 
-    bool fired = g_fnCmdFirearmShoot(human, shootBuf);
+    bool fired = fire_human_firearm(human, shootBuf);
 
     if (overrideAim) {
         *aimCur = savedAimCur;
@@ -2871,8 +2935,10 @@ static bool resolve_all_bindings(void) {
     g_fnCanLocalClientControl = (FnCanLocalClientControl)tmp;
     if (!req_sym("GameGUI::IsAnyMenuOpened", &tmp)) return false;
     g_fnIsAnyMenuOpened = (FnIsAnyMenuOpened)tmp;
-    if (!req_sym("GameClient::IsPaused", &tmp)) return false;
-    g_fnIsPaused = (FnIsPaused)tmp;
+    g_fnIsPaused = (FnIsPaused)g_api->ResolveSymbol("GameClient::IsPaused");
+    g_fnServerIsGamePaused = (FnServerIsGamePaused)g_api->ResolveSymbol("?IsGamePaused@GameServer@@QEBA_NXZ");
+    g_ppGameRenderer = (void**)g_api->ResolveSymbol("GameRenderer::_instance");
+    g_fnWillRenderPauseEffect = (FnWillRenderPauseEffect)g_api->ResolveSymbol("?WillRenderPauseEffect@GameRenderer@@AEAA_NXZ");
     if (!req_sym("GameInput::GetSelectedHuman", &tmp)) return false;
     g_fnGetSelectedHuman = (FnGetSelectedHuman)tmp;
     if (!req_sym("GameClient::ConvertScreenToMapCoords", &tmp)) return false;
@@ -2881,10 +2947,12 @@ static bool resolve_all_bindings(void) {
     g_fnCmdLookInDirection = (FnCmdAimLookDir)tmp;
     if (!req_sym("Human_Server::CmdAimInDirection", &tmp)) return false;
     g_fnCmdAimInDirection = (FnCmdAimLookDir)tmp;
-    if (!req_sym("Human_Server::CmdFirearmShoot", &tmp)) return false;
-    g_fnCmdFirearmShoot = (FnCmdFirearmShoot)tmp;
-    if (!req_sym("Firearm::ReadyAim", &tmp)) return false;
-    g_fnFirearmReadyAim = (FnFirearmReadyAim)tmp;
+    g_fnCmdFirearmShoot = (FnCmdFirearmShoot)g_api->ResolveSymbol("Human_Server::CmdFirearmShoot");
+    if (!req_sym("Human_Server::CmdFirearmReadyAim", &tmp)) return false;
+    g_fnCmdFirearmReadyAim = (FnCmdFirearmReadyAim)tmp;
+    g_fnFirearmReadyAim = (FnFirearmReadyAim)g_api->ResolveSymbol("Firearm::ReadyAim");
+    if (!req_sym("?Fire@Firearm@@QEAA_NAEBVVector3@@0MMAEBUsFirearmShoot@@@Z", &tmp)) return false;
+    g_fnFirearmFire = (FnFirearmFire)tmp;
     if (!req_sym("Firearm::IsEmpty", &tmp)) return false;
     g_fnFirearmIsEmpty = (FnFirearmIsEmpty)tmp;
     if (!req_sym("Firearm::IsMagazineFull", &tmp)) return false;
@@ -2914,6 +2982,7 @@ static bool resolve_all_bindings(void) {
     if (!req_field("GameCommon", "m_entityPool", &g_offEntityPool)) return false;
     if (!req_field("Entity_Common", "m_id", &g_offEntityId)) return false;
     if (!req_field("Entity_Common", "m_origin", &g_offEntityOrigin)) return false;
+    if (!req_field("Entity_Common", "m_up", &g_offEntityUp)) return false;
     if (!req_field("Entity_Common", "m_health", &g_offEntityHealth)) return false;
 
     if (!req_field("GameClient", "m_state", &g_offGameClientState)) return false;
@@ -2962,6 +3031,7 @@ static bool resolve_all_bindings(void) {
 
     if (!req_field("Equipment", "m_pTemplate", &g_offEqpTemplate)) return false;
     if (!req_field("Equipment", "m_state", &g_offEqpState)) return false;
+    if (!req_field("Firearm", "m_muzzleDistance", &g_offFirearmMuzzleDist)) return false;
     if (!req_field("Equipment_Template", "type", &g_offEqpTmplType)) return false;
 
     if (!req_field("sFirearmShoot", "targetDist", &g_offShootDist)) return false;

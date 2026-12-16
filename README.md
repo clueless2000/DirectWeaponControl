@@ -1,6 +1,9 @@
 # Direct Weapon Control
 
-A standalone native plugin (`dk2ml` API v3) for **Door Kickers 2** (v1.14) that adds real-time manual aim, trigger control, tactical reload on the move, crouch toggle, mounted DShK direct/suppressive fire, and full multi-player Co-op support while the mission clock is running.
+A standalone native plugin (`dk2ml` API v3) for **Door Kickers 2** (v1.15) that adds real-time manual aim, trigger control, tactical reload on the move, crouch toggle, mounted DShK direct/suppressive fire, and full multi-player Co-op support while the mission clock is running.
+
+> **DK2 v1.15 Compatibility Update:**
+> - Updated manifest (`gameVersion="115"` / `MOD_GAME_VERSION 115u`) and replaced functions MSVC-inlined in DK2 v1.15 (`GameClient::IsPaused` → `GameServer::IsGamePaused` / `GameRenderer::WillRenderPauseEffect`, `Firearm::ReadyAim` → `Human_Server::CmdFirearmReadyAim`, `Human_Server::CmdFirearmShoot` → direct `Firearm::Fire` with `Entity_Common::m_up` + `Firearm::m_muzzleDistance`).
 
 ---
 
@@ -22,14 +25,14 @@ A standalone native plugin (`dk2ml` API v3) for **Door Kickers 2** (v1.14) that 
   - Guests can use Direct Aim & Manual Fire, Tactical Reload on the Move, Crouch Key, Look-At clearing, and Mounted DShK Suppressive Fire on their own troopers simultaneously alongside the Host and other Guests (`Net_CanLocalClientControl` ownership guard).
   - Completely silent in chat and idle in Single-Player; Modloader setting differences between players are completely negligible (each player's troopers follow that player's own Aim Mode, Auto-Reload, Tactical Reload, Disable AI Auto-Aim, and DShK burst settings).
   - Two-way badge sync so Host and all Guests see each other's active Direct-Fire and DShK Suppressive-Fire diamond badges.
-- **Mod-Friendly:** Routes every shot through native `Human_Server::CmdFirearmShoot → Firearm::Fire` with zero XML overrides, so Wall Penetrating, Stray Rounds, Euphoria Ragdolls, Realistic Ammo Count, QOL Tweaks / Rake5000 Gameplay Tweaks, era's Free Camera, era's UI Enhancements, and Helmet Cam all work seamlessly.
+- **Mod-Friendly:** Routes every shot through native `Firearm::Fire` with zero XML overrides, so Wall Penetrating, Stray Rounds, Euphoria Ragdolls, Realistic Ammo Count, QOL Tweaks / Rake5000 Gameplay Tweaks, era's Free Camera, era's UI Enhancements, and Helmet Cam all work seamlessly.
 
 ---
 
 ## Requirements
 
 - [Door Kickers 2 Modloader (`dk2ml` 2.0.2+)](https://github.com/gabrweu/doorkickers-modloader)
-- Door Kickers 2 **game version 114** (all symbols, offsets, sizes, and enums are resolved dynamically from `DoorKickers2.pdb`)
+- Door Kickers 2 **game version 115** (all symbols, offsets, sizes, and enums are resolved dynamically from `DoorKickers2.pdb`)
 
 ## Installation
 

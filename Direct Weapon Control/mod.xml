@@ -6,6 +6,6 @@
 	tags="Gameplay,Utility"
 	changeNotes="1.0.0: Initial release - RMB aim + LMB tap/hold fire, Direct-Aim toggle keybind, DShK tilt-slider LMB+RMB firing, selectable aim modes (Cursor Free-Fire / Wait for Muzzle Alignment)."
 	languageMod=""
-	gameVersion="114"
+	gameVersion="115"
 	version="1.0.0"
 />
